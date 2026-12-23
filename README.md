@@ -40,6 +40,7 @@ Agent 会读取本仓库的 SKILL.md 与其引用的 references / schemas / scri
 - 「把这篇论文的 Figure 3、Methods 和代码逐项对齐，告诉我能否复现。」
 - 「检查论文 Methods 与 notebook 参数是否冲突，并生成可追溯表。」
 - 「代码暂时跑不了；请给出不补造参数的最小复现指导和阻塞项。」
+- 「上次审计后补充表被替换了。请用 `--check --impact` 列出直接引用它的分析和图版，先保留旧版报告。」
 
 ## 支持的六种请求模式
 
@@ -78,6 +79,49 @@ Agent 会在项目目录中产出：
 - **不过度解释**：相关性不得升级为因果，富集分数不得冒充生化活性，时序排序不得当作发育时间；
 - **fail-closed 校验**：校验器（`scripts/validate_reconstruction.py`）对结构、状态、证据绑定做严格机器校验，缺 `jsonschema` 4.x 时直接拒绝放行。
 
+## 本地建档、变更检查与报告生成
+
+以下命令从仓库根目录运行，示例使用 Python 3.12。建档和基础变更检查只用标准库。关联分析、生成报告和校验还需要 `jsonschema` 4.x。
+
+### 1. 为本地材料建档
+
+假设独立的项目目录 `work/paper-a` 已有论文副本 `evidence/paper.pdf` 和源码目录 `evidence/code`。所有 `--source` 和 `--role` 路径均相对该项目目录。
+
+```bash
+scripts=skills/dev-reconstruct-bioinfo-protocol/scripts
+project=work/paper-a
+python "$scripts/inventory_sources.py" --project-dir "$project" --project-id paper-a \
+  --source evidence/paper.pdf --role evidence/paper.pdf=main_text,methods_text \
+  --source evidence/code --role evidence/code=code
+```
+
+脚本递归扫描选定路径，排除缓存、依赖目录、链接和项目生成物，按相对路径排序去重，生成带 SHA-256 的 `source_inventory.json` 和初始 `working_state.json`。已有清单或工作状态时会停止。未指定的角色保留为 `unknown`，文件级设置优先于目录级设置。六个阶段均从 `not_started` 开始。
+
+### 2. 继续上次的工作
+
+```bash
+python "$scripts/inventory_sources.py" --project-dir "$project" --check
+# 已有与清单匹配的 manifest 时，可进一步定位受影响的分析与图版
+python "$scripts/inventory_sources.py" --project-dir "$project" --check --impact
+```
+
+两条命令都只读。返回码 `0` 表示已检查的本地来源没有变化，`1` 表示发现变化，`2` 表示输入或调用错误。检查范围限已登记的路径，远程来源和仍不可用的材料列在 `skipped`。新增文件需另行登记。发生变化时，`changes` 给出来源 ID、路径和原因，`--impact` 还会按证据 ID 和文件路径列出直接关联的 `linked_analyses` 及 `panels`。下游间接影响须按[工作流](skills/dev-reconstruct-bioinfo-protocol/references/workflow.md)复核。
+
+### 3. 从审核后的记录生成交付文件
+
+先按[证据契约](skills/dev-reconstruct-bioinfo-protocol/references/evidence-contract.md)填写 `reconstruction_manifest.json`。保持来源记录与清单一致，并在 `working_state.json` 同步实际阶段、阻塞项与失效历史。仅有论文 PDF 和来源清单时，仍需完成逐项证据审查。
+
+```bash
+python "$scripts/render_reconstruction.py" --project-dir "$project" --record-artifacts
+python "$scripts/render_reconstruction.py" --project-dir "$project" --check
+```
+
+生成器先在内存中校验候选文件，独立核对每项复现状态。通过后生成 `traceability.tsv`、`REPORT.md` 和 `validation_report.json`。校验失败时在标准输出返回错误，保留现有文件。记录充分的受阻或冲突项目也能交付，具体结论以每项状态为准。
+
+- `--record-artifacts` 将缺少的产物文件名补入工作状态，保留旧版，不改变任何阶段、阻塞项或结论。
+- `--check` 只读检查三份产物与当前生成结果是否逐字节一致，发生差异时返回非零值。校验报告包含项目路径，移动目录后可能需要刷新。
+- 默认保留已有文件。确认差异后可用 `--refresh` 重新生成，变动文件的原版保存在项目内的 `.reconstruction-revisions/`。这个备份只包含被替换的文件。修改证据或主清单前需要单独保存项目版本。
+
 ## 仓库结构
 
 ```text
@@ -97,6 +141,10 @@ bioinfo-protocol-reconstructor/
         ├── schemas/
         │   └── reconstruction_manifest.schema.json
         ├── scripts/
+        │   ├── inventory_sources.py           # 建档、变更检查、分析与图版定位
+        │   ├── render_reconstruction.py       # 生成并检查交付文件
+        │   ├── trace_renderer.py              # 八列追溯表渲染
+        │   ├── evidence_links.py              # 来源关联与输出路径检查
         │   ├── validate_reconstruction.py     # 项目校验器
         │   ├── run_reconstruction.py          # 执行包装器（独立 run 目录）
         │   ├── finalize_execution.py          # 执行判定器（绑定检查与证据）
