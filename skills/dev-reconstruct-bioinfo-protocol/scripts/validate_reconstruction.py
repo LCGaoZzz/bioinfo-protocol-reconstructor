@@ -20,8 +20,11 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
+from contextvars import ContextVar
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from importlib import metadata
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlparse
@@ -30,6 +33,7 @@ SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 if str(SCRIPT_DIRECTORY) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIRECTORY))
 
+from evidence_links import protect_evidence
 from execution_contract import (
     argv_seed_bindings,
     dependency_contract_errors,
@@ -1646,12 +1650,41 @@ def _evaluate_check_verification(
     return observed, _strict_json_equal(observed, expected), None
 
 
-def _sha256_file(path: Path) -> str:
+def _file_signature(path: Path) -> tuple[int, ...]:
+    info = path.stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+# One validation can revisit the same large artifact through many evidence lanes.
+# Scope reuse to that call, including when multiple projects are checked in parallel.
+_DIGESTS: ContextVar[dict[Path, tuple[tuple[int, ...], str]] | None] = ContextVar(
+    "validation_digests", default=None
+)
+
+
+def _stream_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    digests = _DIGESTS.get()
+    if digests is None:
+        return _stream_sha256(path)
+    signature = _file_signature(path)
+    if path in digests:
+        previous, digest = digests[path]
+        if previous != signature:
+            raise OSError(f"evidence changed during validation: {path}")
+        return digest
+    digest = _stream_sha256(path)
+    if signature != _file_signature(path):
+        raise OSError(f"evidence changed while hashing: {path}")
+    digests[path] = (signature, digest)
+    return digest
 
 
 def _project_relative_path(project_dir: Path, value: Any) -> tuple[Path | None, str | None]:
@@ -1709,20 +1742,27 @@ def _source_set_fingerprint(sources: Any) -> str:
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _read_json(path: Path, errors: list[dict[str, str]]) -> Any | None:
+def _read_json(
+    path: Path, errors: list[dict[str, str]], text: str | None = None
+) -> dict[str, Any] | None:
     try:
         value = json.loads(
-            path.read_text(encoding="utf-8"),
+            path.read_text(encoding="utf-8") if text is None else text,
             object_pairs_hook=_strict_json_object,
             parse_constant=_reject_strict_json_constant,
         )
-        json.dumps(value, ensure_ascii=False, allow_nan=False)
+        if not isinstance(value, dict):
+            errors.append(_finding("invalid_json_root", path.name, "expected a JSON object"))
+            return None
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
         return value
     except FileNotFoundError:
         errors.append(_finding("missing_file", path.name, f"required file is missing: {path.name}"))
     except UnicodeDecodeError as exc:
         errors.append(_finding("invalid_encoding", path.name, f"file is not UTF-8: {exc}"))
-    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+    except OSError as exc:
+        errors.append(_finding("unreadable_file", path.name, str(exc)))
+    except (TypeError, ValueError, RecursionError) as exc:
         errors.append(
             _finding(
                 "invalid_json",
@@ -1734,11 +1774,12 @@ def _read_json(path: Path, errors: list[dict[str, str]]) -> Any | None:
 
 
 def _read_trace_table(
-    path: Path, errors: list[dict[str, str]]
+    path: Path, errors: list[dict[str, str]], text: str | None = None
 ) -> tuple[list[str], list[dict[str, str]]]:
     try:
-        with path.open("r", encoding="utf-8", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter="\t")
+        with (path.open("r", encoding="utf-8", newline="") if text is None
+              else io.StringIO(text, newline="")) as handle:
+            reader = csv.DictReader(handle, delimiter="\t", strict=True)
             header = reader.fieldnames or []
             rows = list(reader)
     except FileNotFoundError:
@@ -1746,6 +1787,9 @@ def _read_trace_table(
         return [], []
     except UnicodeDecodeError as exc:
         errors.append(_finding("invalid_encoding", path.name, f"file is not UTF-8: {exc}"))
+        return [], []
+    except (csv.Error, OSError) as exc:
+        errors.append(_finding("invalid_trace_table", path.name, str(exc)))
         return [], []
 
     if header != TRACE_HEADER:
@@ -1766,6 +1810,14 @@ def _read_trace_table(
                 )
             )
         for column in TRACE_HEADER:
+            if any(c in str(row.get(column, "")) for c in "\t\r\n"):
+                errors.append(
+                    _finding(
+                        "invalid_trace_cell",
+                        f"{path.name}:line {index}:{column}",
+                        "traceability cells cannot contain tabs or line breaks",
+                    )
+                )
             if row.get(column) is None or not str(row.get(column, "")).strip():
                 errors.append(
                     _finding(
@@ -1788,6 +1840,8 @@ def _schema_validate(
         return "failed"
     try:
         import jsonschema  # type: ignore
+        if metadata.version("jsonschema").split(".")[0] != "4":
+            raise ImportError("incompatible jsonschema version")
     except ImportError:
         errors.append(
             _finding(
@@ -1802,7 +1856,7 @@ def _schema_validate(
         schema,
         format_checker=jsonschema.FormatChecker(),
     )
-    schema_errors = sorted(validator.iter_errors(manifest), key=lambda item: list(item.path))
+    schema_errors = sorted(validator.iter_errors(manifest), key=lambda item: item.json_path)
     for exc in schema_errors:
         location = ".".join(str(part) for part in exc.absolute_path) or "$"
         errors.append(_finding("schema_violation", location, exc.message))
@@ -5297,16 +5351,12 @@ def _report_statement_line(analysis_id: str, statement: dict[str, Any]) -> str:
     )
 
 
-def _validate_manifest_derived_report(
-    report_text: str,
+def _report_lines(
     analyses_by_id: dict[str, dict[str, Any]],
     derived_statuses: dict[str, dict[str, Any]],
-    errors: list[dict[str, str]],
-) -> None:
-    """Reject free-standing claims and require manifest-derived report lines."""
-
+) -> list[str]:
     expected_lines = ["# Reconstruction report", "## Status"]
-    for analysis_id, analysis in analyses_by_id.items():
+    for analysis_id in analyses_by_id:
         derived = str(derived_statuses.get(analysis_id, {}).get("derived", ""))
         expected_lines.append(f"- {analysis_id}: {derived}")
     for heading, key in REPORT_SECTIONS:
@@ -5332,6 +5382,25 @@ def _validate_manifest_derived_report(
                 f"{issue.get('description', '')} [evidence: {references}]"
             )
     expected_lines.extend(issue_lines or ["- none"])
+    return expected_lines
+
+
+def render_report(manifest: dict[str, Any]) -> str:
+    """Format declared statuses. Validation compares them with independent derivations."""
+    analyses = {a["analysis_id"]: a for a in manifest["analyses"]}
+    statuses = {key: {"derived": a["reproduction_status"]} for key, a in analyses.items()}
+    lines = _report_lines(analyses, statuses)
+    return "\n".join(("\n" if line.startswith("## ") else "") + line for line in lines) + "\n"
+
+
+def _validate_manifest_derived_report(
+    report_text: str,
+    analyses_by_id: dict[str, dict[str, Any]],
+    derived_statuses: dict[str, dict[str, Any]],
+    errors: list[dict[str, str]],
+) -> None:
+    """Reject free-standing claims and require manifest-derived report lines."""
+    expected_lines = _report_lines(analyses_by_id, derived_statuses)
 
     actual_lines: list[str] = []
     allowed_lines = set(expected_lines)
@@ -5368,25 +5437,32 @@ def _validate_manifest_derived_report(
         )
 
 
-def validate_project(project_dir: Path, write_report: bool = False) -> dict[str, Any]:
-    project_dir = project_dir.resolve()
-    errors: list[dict[str, str]] = []
-    warnings: list[dict[str, str]] = []
+SCHEMA_PATH = SCRIPT_DIRECTORY.parent / "schemas" / "reconstruction_manifest.schema.json"
 
+
+def _validate_documents(
+    project_dir: Path,
+    errors: list[dict[str, str]],
+    warnings: list[dict[str, str]],
+    documents: dict[str, str] | None,
+) -> tuple[str, dict[str, Any], str]:
     manifest_path = project_dir / "reconstruction_manifest.json"
     trace_path = project_dir / "traceability.tsv"
     inventory_path = project_dir / "source_inventory.json"
     state_path = project_dir / "working_state.json"
     report_path = project_dir / "REPORT.md"
-    schema_path = Path(__file__).resolve().parents[1] / "schemas" / "reconstruction_manifest.schema.json"
 
     manifest = _read_json(manifest_path, errors)
     inventory = _read_json(inventory_path, errors)
-    working_state = _read_json(state_path, errors)
-    _, trace_rows = _read_trace_table(trace_path, errors)
+    working_state = _read_json(state_path, errors, documents.get(state_path.name) if documents else None)
+    _, trace_rows = _read_trace_table(
+        trace_path, errors, documents[trace_path.name] if documents is not None else None
+    )
 
     report_text: str | None = None
-    if not report_path.is_file():
+    if documents is not None:
+        report_text = documents[report_path.name]
+    elif not report_path.is_file():
         errors.append(_finding("missing_file", "REPORT.md", "required file is missing: REPORT.md"))
     else:
         try:
@@ -5403,11 +5479,15 @@ def validate_project(project_dir: Path, write_report: bool = False) -> dict[str,
                     )
                 )
 
-    schema_status = _schema_validate(manifest, schema_path, errors, warnings)
+    schema_status = _schema_validate(manifest, SCHEMA_PATH, errors, warnings)
     derived_statuses: dict[str, dict[str, Any]] = {}
     derived_overall = "受阻"
 
-    if isinstance(manifest, dict):
+    # A record may still have actionable semantic errors (e.g. missing audit
+    # topics) alongside a schema violation. Keep those diagnostics when possible.
+    if isinstance(manifest, dict) and (
+        schema_status == "passed" or any(e["code"] == "schema_violation" for e in errors)
+    ):
         task = manifest.get("task", {}) if isinstance(manifest.get("task"), dict) else {}
         task_mode = str(task.get("mode", ""))
         execution_scope = str(task.get("execution_scope", "none"))
@@ -5435,7 +5515,6 @@ def validate_project(project_dir: Path, write_report: bool = False) -> dict[str,
             if isinstance(source, dict)
         }
 
-        inventory_ids: set[str] = set()
         if isinstance(inventory, dict):
             if inventory.get("schema_version") != "1.0.0":
                 errors.append(
@@ -5453,9 +5532,21 @@ def validate_project(project_dir: Path, write_report: bool = False) -> dict[str,
                         "project_id must match reconstruction_manifest.json",
                     )
                 )
-            for source in inventory.get("sources", []):
-                if isinstance(source, dict):
-                    inventory_ids.add(str(source.get("source_id", "")))
+            inventory_sources = inventory.get("sources")
+            if not isinstance(inventory_sources, list) or not all(
+                isinstance(source, dict) for source in inventory_sources
+            ):
+                errors.append(
+                    _finding("invalid_inventory_sources", "source_inventory.json.sources",
+                             "expected an array of source records")
+                )
+                inventory_sources = []
+            inventory_ids = {str(item.get("source_id", "")) for item in inventory_sources}
+            if len(inventory_ids) != len(inventory_sources):
+                errors.append(
+                    _finding("duplicate_inventory_source", "source_inventory.json.sources",
+                             "each source_id must occur exactly once")
+                )
             if inventory_ids != source_id_set:
                 errors.append(
                     _finding(
@@ -5466,15 +5557,9 @@ def validate_project(project_dir: Path, write_report: bool = False) -> dict[str,
                 )
             inventory_by_id = {
                 str(source.get("source_id", "")): source
-                for source in inventory.get("sources", [])
-                if isinstance(source, dict)
+                for source in inventory_sources
             }
-            manifest_by_id = {
-                str(source.get("source_id", "")): source
-                for source in manifest.get("sources", [])
-                if isinstance(source, dict)
-            }
-            if inventory_by_id != manifest_by_id:
+            if not _strict_json_equal(inventory_by_id, sources_by_id):
                 errors.append(
                     _finding(
                         "inventory_manifest_content_mismatch",
@@ -6968,8 +7053,13 @@ def validate_project(project_dir: Path, write_report: bool = False) -> dict[str,
                         )
                     )
             if derived_overall != "已执行验证":
+                # A mixed project must still report each qualifying analysis verbatim.
+                verified_lines = {
+                    f"- {key}: 已执行验证" for key, item in derived_statuses.items()
+                    if item["derived"] == "已执行验证"
+                }
                 for line_number, line in enumerate(report_text.splitlines(), start=1):
-                    if _line_asserts_completion(line):
+                    if line.strip() not in verified_lines and _line_asserts_completion(line):
                         errors.append(
                             _finding(
                                 "unsupported_completion_language",
@@ -6990,10 +7080,40 @@ def validate_project(project_dir: Path, write_report: bool = False) -> dict[str,
                 allow_attributed_claims=True,
             )
 
-    result = {
-        "validator": "dev-reconstruct-bioinfo-protocol/1.4.0",
+    return schema_status, derived_statuses, derived_overall
+
+
+def _inspect_project(
+    project_dir: Path, documents: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """Check on-disk evidence with the delivered or proposed package files."""
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+    schema_status, derived_statuses, derived_overall = "failed", {}, "受阻"
+    digests: dict[Path, tuple[tuple[int, ...], str]] = {}
+    token = _DIGESTS.set(digests)
+    try:
+        schema_status, derived_statuses, derived_overall = _validate_documents(
+            project_dir, errors, warnings, documents
+        )
+        for path, (signature, _) in digests.items():
+            if _file_signature(path) != signature:
+                raise OSError(f"evidence changed during validation: {path}")
+    except (OSError, ValueError, RecursionError, csv.Error) as exc:
+        errors.append(_finding("validation_input_error", str(project_dir), str(exc)))
+        derived_statuses, derived_overall = {}, "受阻"
+    except (AttributeError, TypeError, KeyError, IndexError):
+        # Wrong container types can make further traversal impossible. The schema
+        # findings already identify those fields. Do not hide validator bugs on
+        # conforming documents.
+        if not any(e["code"] == "schema_violation" for e in errors):
+            raise
+    finally:
+        _DIGESTS.reset(token)
+    return {
+        "validator": "dev-reconstruct-bioinfo-protocol/1.5.0",
         "project_dir": str(project_dir),
-        "valid": not errors,
+        "valid": schema_status == "passed" and not errors,
         "schema_validation": schema_status,
         "derived_statuses": derived_statuses,
         "derived_overall_status": derived_overall,
@@ -7007,9 +7127,27 @@ def validate_project(project_dir: Path, write_report: bool = False) -> dict[str,
         ),
     }
 
+
+def validate_project(project_dir: Path, write_report: bool = False) -> dict[str, Any]:
+    project_dir = project_dir.resolve()
+    result = _inspect_project(project_dir)
     if write_report:
         output_path = project_dir / "validation_report.json"
-        output_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            if output_path.is_symlink():
+                raise OSError("refusing to overwrite a symbolic link")
+            protect_evidence(
+                project_dir, [output_path.name],
+                _read_json(project_dir / "reconstruction_manifest.json", []) or {},
+                _read_json(project_dir / "source_inventory.json", []) or {},
+            )
+            with tempfile.TemporaryDirectory(dir=project_dir) as directory:
+                temp_path = Path(directory) / output_path.name
+                temp_path.write_bytes((json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode())
+                temp_path.replace(output_path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            result["valid"] = False
+            result["errors"].append(_finding("report_write_failed", output_path.name, str(exc)))
     return result
 
 

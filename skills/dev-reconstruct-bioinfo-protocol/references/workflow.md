@@ -15,6 +15,13 @@ For a new project:
 4. compute an inventory fingerprint from normalized source identifiers and
    file hashes.
 
+For project-local material, `scripts/inventory_sources.py --project-dir <dir>
+--project-id <id> --source <relative-path>` initializes the two Stage 1 JSON
+files. Repeat `--source` as needed. Use `--role path=role,role` for reviewed
+roles, with the most specific file or directory taking precedence. Unknown
+roles remain explicit. IDs are assigned in sorted path order on first creation.
+Keep those IDs fixed when adding later sources. No stage is marked complete.
+
 For a resumed project, parse the existing state and artifacts first. Reuse a
 completed stage only when:
 
@@ -22,6 +29,15 @@ completed stage only when:
 - recorded source fingerprints still match;
 - no upstream stage was invalidated;
 - the user's target has not changed in a way that changes the stage output.
+
+Use `inventory_sources.py --project-dir <dir> --check` to compare registered
+project-relative files without modifying the inventory. Inspect `skipped`
+and inventory newly supplied files separately. With a schema-conforming
+manifest for the same project and sources, add `--impact` to include
+`linked_analyses` and panel IDs per change. Links come from source IDs and
+resolved paths, including owned outputs and shared execution inputs.
+Downstream dependencies still require review. A successful check covers
+only the recorded local files it could compare.
 
 When an input changes, invalidate the earliest affected stage and all dependent
 downstream stages. Preserve old artifacts under a prior run/revision; do not
@@ -272,6 +288,17 @@ Actions:
   against the code-guidance contract;
 - report scientific checks not mechanically decidable as warnings or blockers,
   never as automatically passed.
+
+For an initial handoff, run `scripts/render_reconstruction.py --project-dir
+<dir> --record-artifacts`. Keep the inventory, manifest and working state
+consistent first. The renderer checks the proposed files in memory, registers
+missing manifest, TSV and Markdown filenames with this option, and leaves
+stage decisions, invalidations and blockers unchanged. If a draft already
+exists, use `--check` to inspect differences. Only use `--refresh` when those
+changes are intended. Replaced files are archived in
+`.reconstruction-revisions/`. Preserve the earlier evidence separately.
+When rendering fails, the diagnostics go to stdout and the previous files
+remain in place.
 
 Run the packaged validator when locally executable and save
 `validation_report.json`. If it cannot run, record the environment error; manual

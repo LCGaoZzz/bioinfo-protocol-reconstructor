@@ -210,6 +210,11 @@ def main() -> int:
         command.pop(0)
     if len(command) < 2 or any(not str(token) for token in command):
         raise SystemExit("a non-shell command with at least two argv tokens is required after --")
+    # Reject options that do not execute a script even on hosts without that launcher.
+    if not _argv_executes_entrypoint(command, args.entrypoint):
+        raise SystemExit(
+            "command argv must execute the declared entrypoint with a compatible launcher"
+        )
     launcher = command[0]
     if Path(launcher).is_absolute() or any(separator in launcher for separator in ("/", "\\")):
         if not Path(launcher).is_file():
@@ -218,10 +223,6 @@ def main() -> int:
         raise SystemExit(f"command launcher is not available on PATH: {launcher}")
 
     entrypoint = _relative_file(root, args.entrypoint, must_exist=True)
-    if not _argv_executes_entrypoint(command, args.entrypoint):
-        raise SystemExit(
-            "command argv must execute the declared entrypoint with a compatible launcher"
-        )
     code_closure, code_closure_gaps = python_local_import_closure(root, entrypoint)
     if code_closure_gaps:
         raise SystemExit(

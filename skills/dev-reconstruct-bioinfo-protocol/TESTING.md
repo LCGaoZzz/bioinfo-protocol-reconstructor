@@ -3,6 +3,30 @@
 These tests validate the local Skill contract. They are synthetic contract
 tests, not evidence that any scientific paper has been reproduced.
 
+## Evidence package regression tests
+
+Run from the repository root with Python and `jsonschema` 4.x.
+
+```bash
+python -B -m unittest discover -s skills/dev-reconstruct-bioinfo-protocol/tests -p 'test_*.py' -v
+```
+
+The local tests exercise the inventory and rendering commands on temporary
+files. They cover overlapping selections, explicit roles, symlink exclusion,
+deterministic IDs, read-only change detection, and mapping changed files to
+panels. The end-to-end fixture supplies reviewed stage records, renders all
+three derived outputs, checks the package from disk and verifies that only
+requested artifact names were appended to the working state.
+
+Other tests cover rollback after interrupted writes, prior-version retention,
+overlapping evidence and report paths, and mixed verified and blocked analyses.
+Invalid JSON roots, duplicate inventory entries, malformed TSV and an
+incompatible schema library must produce a failed validation. Fingerprint tests
+count full reads of a shared input. The validator streams each unchanged path
+once per call, checks file metadata for changes and rehashes on the next call.
+This assumes a stable local filesystem and provides no protection against
+deliberate manipulation of the project.
+
 ## Static and scenario tests
 
 From the workspace root:

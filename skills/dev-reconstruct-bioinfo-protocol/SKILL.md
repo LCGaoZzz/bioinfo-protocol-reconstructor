@@ -108,6 +108,14 @@ Load only the resources needed for the active decision:
 - `references/reuse-routing.md`: only when choosing an optional Omicos Skill;
 - `schemas/reconstruction_manifest.schema.json`: immediately before writing or
   validating `reconstruction_manifest.json`;
+- `scripts/inventory_sources.py`: initialize a new local inventory from
+  explicitly selected files or directories. On resume, use `--check` for
+  read-only fingerprint comparison. Add `--impact` with a matching manifest
+  to locate directly linked analyses and panels. Review skipped sources and
+  newly supplied files separately;
+- `scripts/render_reconstruction.py`: generate the trace table, report and
+  validation result from reviewed JSON at handoff. The scripts load
+  `trace_renderer.py` and `evidence_links.py` internally;
 - `scripts/validate_reconstruction.py`: validation implementation; run the
   local resource rather than rewriting it when it is executable;
 - `scripts/run_reconstruction.py`: stage-4 process wrapper; use it for a new
@@ -273,6 +281,20 @@ metabolic scores into measured flux. State the experiment or evidence that
 would be needed for a stronger claim.
 
 ## Validation and delivery
+
+For a local handoff with the three reviewed JSON inputs, run the following
+from the repository root, substituting the actual project directory.
+
+```text
+python skills/dev-reconstruct-bioinfo-protocol/scripts/render_reconstruction.py --project-dir <project_dir> --record-artifacts
+```
+
+The renderer validates candidate documents against on-disk evidence before
+writing. It can register the filenames in `working_state.json` and archive the
+prior state. It never decides which stages to mark complete or fixes a declared
+status. Review differences with `--check` before using `--refresh` to archive
+and replace existing derived files. If validation fails, keep the diagnostics
+and correct the source records only when the evidence supports a correction.
 
 Validate structure and semantic status with:
 
